@@ -21,6 +21,7 @@ import SignInScreen from "../screens/consumer/SignInScreen";
 import ChooseRoleScreen from "../screens/consumer/ChooseRoleScreen";
 import WriteReviewScreen from "../screens/consumer/WriteReviewScreen";
 import CommPrefsScreen from "../screens/consumer/CommPrefsScreen";
+import PrivacyPolicyScreen from "../screens/consumer/PrivacyPolicyScreen";
 
 import PortalHomeScreen from "../screens/portal/PortalHomeScreen";
 
@@ -109,6 +110,12 @@ function MainTabs() {
   );
 }
 
+// The two entry points a signed-out and a signed-in person actually land on —
+// SignIn and Main — each register this alongside themselves below, since
+// RootStack only ever has one branch's screens registered at a time and
+// navigation.navigate("PrivacyPolicy") only resolves if it's in that set.
+const privacyPolicyOptions = { ...stackOptions, headerShown: true, title: "Privacy Policy" };
+
 export default function RootNavigator() {
   const { session, role, rolePending, authLoading, passwordRecovery } = useAppState();
 
@@ -135,7 +142,10 @@ export default function RootNavigator() {
     <NavigationContainer>
       <RootStack.Navigator screenOptions={{ headerShown: false }}>
         {!signedIn ? (
-          <RootStack.Screen name="SignIn" component={SignInScreen} />
+          <>
+            <RootStack.Screen name="SignIn" component={SignInScreen} />
+            <RootStack.Screen name="PrivacyPolicy" component={PrivacyPolicyScreen} options={privacyPolicyOptions} />
+          </>
         ) : rolePending ? (
           // Signed in, but the account type was never asked for — every Google
           // signup. Routing on the fallback role would drop a funeral home into
@@ -146,7 +156,10 @@ export default function RootNavigator() {
         ) : role === "provider" ? (
           <RootStack.Screen name="PortalHome" component={PortalHomeScreen} />
         ) : (
-          <RootStack.Screen name="Main" component={MainTabs} />
+          <>
+            <RootStack.Screen name="Main" component={MainTabs} />
+            <RootStack.Screen name="PrivacyPolicy" component={PrivacyPolicyScreen} options={privacyPolicyOptions} />
+          </>
         )}
       </RootStack.Navigator>
     </NavigationContainer>

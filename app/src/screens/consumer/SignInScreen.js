@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { View, Text, Pressable, ScrollView } from "react-native";
+import { useNavigation } from "@react-navigation/native";
 import { LinearGradient } from "expo-linear-gradient";
 import { SvgXml } from "react-native-svg";
 import { TextField, PrimaryButton, Banner, Card, Wordmark } from "../../components/ui";
@@ -26,6 +27,7 @@ const RESEND_COOLDOWN_SECONDS = 60;
 //
 // mode: signup | confirm | login | forgot | reset | mfa | mfaEnroll
 export default function SignInScreen() {
+  const navigation = useNavigation();
   const {
     login,
     signup,
@@ -537,6 +539,12 @@ export default function SignInScreen() {
             ) : null}
           </>
         )}
+
+        <Pressable onPress={() => navigation.navigate("PrivacyPolicy")} style={{ marginTop: spacing.xl }}>
+          <Text style={[type.caption, onGradientMuted, { textAlign: "center", textDecorationLine: "underline" }]}>
+            Privacy Policy
+          </Text>
+        </Pressable>
       </ScrollView>
     </LinearGradient>
   );

@@ -22,6 +22,7 @@ export default function AccountScreen({ navigation }) {
       <Text style={[type.caption, { marginBottom: spacing.lg }]}>{consumerUser?.email}</Text>
       <Card>
         <Row label="Communication preferences" onPress={() => navigation.navigate("CommPrefs")} />
+        <Row label="Privacy Policy" onPress={() => navigation.navigate("PrivacyPolicy")} />
         <Row label="Sign out" onPress={consumerLogout} />
       </Card>
 
