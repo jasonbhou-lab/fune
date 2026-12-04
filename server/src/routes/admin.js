@@ -21,29 +21,42 @@ const MAX_ANALYTICS_ROWS = 50000;
 
 router.use(requireAuth("platform_admin"));
 
-router.get("/orgs", async (_req, res) => {
-  const { data: orgs, error } = await supabase.from("orgs").select(ORG_COLUMNS).limit(MAX_ROWS);
-  if (error) return res.status(500).json({ error: "Couldn't load organizations." });
-  const { data: locations } = await supabase.from("locations").select("id, orgId:org_id");
-  const { data: providerProfiles } = await supabase.from("profiles").select("id, orgId:org_id").eq("role", "provider");
+/** How many of `rows` belong to each org id, in one pass. */
+function countByOrg(rows) {
+  const counts = new Map();
+  for (const { orgId } of rows || []) counts.set(orgId, (counts.get(orgId) || 0) + 1);
+  return counts;
+}
 
-  const result = orgs.map((org) => ({
-    ...org,
-    locationCount: (locations || []).filter((l) => l.orgId === org.id).length,
-    userCount: (providerProfiles || []).filter((u) => u.orgId === org.id).length,
-  }));
-  res.json(result);
+router.get("/orgs", async (_req, res) => {
+  const [{ data: orgs, error }, { data: locations }, { data: providerProfiles }] = await Promise.all([
+    supabase.from("orgs").select(ORG_COLUMNS).limit(MAX_ROWS),
+    supabase.from("locations").select("orgId:org_id"),
+    supabase.from("profiles").select("orgId:org_id").eq("role", "provider"),
+  ]);
+  if (error) return res.status(500).json({ error: "Couldn't load organizations." });
+
+  // Counted once rather than by re-scanning both lists for every organization,
+  // which grew with orgs × locations.
+  const locationCounts = countByOrg(locations);
+  const userCounts = countByOrg(providerProfiles);
+  res.json(
+    orgs.map((org) => ({
+      ...org,
+      locationCount: locationCounts.get(org.id) || 0,
+      userCount: userCounts.get(org.id) || 0,
+    }))
+  );
 });
 
 router.get("/orgs/:id", async (req, res) => {
-  const { data: org, error } = await supabase.from("orgs").select(ORG_COLUMNS).eq("id", req.params.id).maybeSingle();
+  const orgId = req.params.id;
+  const [{ data: org, error }, { data: locations }, { data: users }] = await Promise.all([
+    supabase.from("orgs").select(ORG_COLUMNS).eq("id", orgId).maybeSingle(),
+    supabase.from("locations").select(LOCATION_COLUMNS).eq("org_id", orgId),
+    supabase.from("profiles").select("id, name, email, role:provider_role").eq("role", "provider").eq("org_id", orgId),
+  ]);
   if (error || !org) return res.status(404).json({ error: "Organization not found." });
-  const { data: locations } = await supabase.from("locations").select(LOCATION_COLUMNS).eq("org_id", org.id);
-  const { data: users } = await supabase
-    .from("profiles")
-    .select("id, name, email, role:provider_role")
-    .eq("role", "provider")
-    .eq("org_id", org.id);
   res.json({ ...org, locations: locations || [], users: users || [] });
 });
 
@@ -532,8 +545,12 @@ router.patch("/taxonomy/:id", async (req, res) => {
 router.delete("/taxonomy/:id", async (req, res) => {
   const { data: category, error: findError } = await supabase.from("taxonomy").select("id, label").eq("id", req.params.id).maybeSingle();
   if (findError || !category) return res.status(404).json({ error: "Category not found." });
-  const { count } = await supabase.from("offerings").select("id", { count: "exact", head: true }).eq("category", category.id);
-  const { error } = await supabase.from("taxonomy").delete().eq("id", req.params.id);
+  // offerings.category is not a foreign key, so the delete doesn't change the
+  // count and the two can run together.
+  const [{ count }, { error }] = await Promise.all([
+    supabase.from("offerings").select("id", { count: "exact", head: true }).eq("category", category.id),
+    supabase.from("taxonomy").delete().eq("id", req.params.id),
+  ]);
   if (error) return res.status(500).json({ error: "Couldn't remove category." });
   await appendAudit({ actor: req.user.name, action: "taxonomy_removed", entity: category.id, from: category.label });
   res.json({ removed: category.id, offeringsAffected: count || 0 });
@@ -578,25 +595,31 @@ router.get("/audit-log", async (_req, res) => {
   res.json(data);
 });
 
+/**
+ * Event counts per type, all time and in the last 30 days.
+ *
+ * Asked of the database as counts rather than by downloading up to 50,000 rows
+ * and tallying them here. That also fixes the totals: with a row cap, "all
+ * time" silently stopped growing once the table passed it.
+ */
 router.get("/analytics/funnel", async (_req, res) => {
-  const thirtyDaysAgo = Date.now() - 30 * 86400000;
-  const counts = { allTime: {}, last30Days: {} };
-  for (const type of EVENT_TYPES) {
-    counts.allTime[type] = 0;
-    counts.last30Days[type] = 0;
-  }
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 86400000).toISOString();
+  const count = (type, since) => {
+    let query = supabase.from("analytics_events").select("id", { count: "exact", head: true }).eq("type", type);
+    if (since) query = query.gte("at", since);
+    return query;
+  };
 
-  const { data, error } = await supabase
-    .from("analytics_events")
-    .select("type, at")
-    .in("type", EVENT_TYPES)
-    .order("at", { ascending: false })
-    .limit(MAX_ANALYTICS_ROWS);
-  if (error) return res.status(500).json({ error: "Couldn't load analytics." });
-  for (const evt of data) {
-    counts.allTime[evt.type] += 1;
-    if (new Date(evt.at).getTime() >= thirtyDaysAgo) counts.last30Days[evt.type] += 1;
-  }
+  const results = await Promise.all(
+    EVENT_TYPES.flatMap((type) => [count(type, null), count(type, thirtyDaysAgo)])
+  );
+  if (results.some((r) => r.error)) return res.status(500).json({ error: "Couldn't load analytics." });
+
+  const counts = { allTime: {}, last30Days: {} };
+  EVENT_TYPES.forEach((type, i) => {
+    counts.allTime[type] = results[i * 2].count || 0;
+    counts.last30Days[type] = results[i * 2 + 1].count || 0;
+  });
   res.json(counts);
 });
 

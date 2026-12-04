@@ -69,8 +69,17 @@ export async function findOffering(offeringId) {
   return { offering, location, org };
 }
 
-export async function appendAudit({ actor, action, entity, from = null, to = null }) {
-  const { error } = await supabase.from("audit_log").insert({ actor, action, entity, from_value: from, to_value: to });
+/** One entry, or an array of them written in a single insert. */
+export async function appendAudit(entries) {
+  const rows = (Array.isArray(entries) ? entries : [entries]).map(({ actor, action, entity, from = null, to = null }) => ({
+    actor,
+    action,
+    entity,
+    from_value: from,
+    to_value: to,
+  }));
+  if (rows.length === 0) return;
+  const { error } = await supabase.from("audit_log").insert(rows);
   if (error) console.error("appendAudit failed:", error.message);
 }
 

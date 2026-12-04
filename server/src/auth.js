@@ -18,23 +18,34 @@ function decodeJwtPayload(token) {
   }
 }
 
+const PROFILE_COLUMNS = "id, role, orgId:org_id, providerRole:provider_role, name";
+
+function fetchProfile(userId) {
+  return supabase.from("profiles").select(PROFILE_COLUMNS).eq("id", userId).single();
+}
+
 async function resolveUser(token) {
   if (!token || !supabaseConfigured) return { user: null, mfaSatisfied: false, error: "unconfigured" };
 
-  const { data, error } = await supabase.auth.getUser(token);
+  // The profile lookup needs only the user id, which the token carries as `sub`.
+  // Reading it unverified to *start* that query lets it run alongside getUser()
+  // instead of after it, saving a round trip on every authenticated request.
+  // Nothing read from the token is trusted until getUser() has validated this
+  // exact token string: the early profile is used only if the verified id
+  // matches, and the claims are only consulted below that point.
+  const claims = decodeJwtPayload(token);
+  const sub = typeof claims?.sub === "string" ? claims.sub : null;
+
+  const [{ data, error }, early] = await Promise.all([
+    supabase.auth.getUser(token),
+    sub ? fetchProfile(sub) : null,
+  ]);
   if (error || !data?.user) return { user: null, mfaSatisfied: false, error: "invalid" };
 
-  const { data: profile, error: profileError } = await supabase
-    .from("profiles")
-    .select("id, role, orgId:org_id, providerRole:provider_role, name")
-    .eq("id", data.user.id)
-    .single();
+  const { data: profile, error: profileError } =
+    early && data.user.id === sub ? early : await fetchProfile(data.user.id);
   if (profileError || !profile) return { user: null, mfaSatisfied: false, error: "no_profile" };
 
-  // Reading claims out of the token without verifying the signature locally is
-  // safe only because getUser() above already validated this exact token
-  // string against Supabase. Order matters: never move this earlier.
-  const claims = decodeJwtPayload(token);
   const requiresMfa =
     (profile.role === "provider" && MFA_REQUIRED_PROVIDER_ROLES.includes(profile.providerRole)) ||
     (profile.role === "platform_admin" && REQUIRE_ADMIN_MFA);
@@ -148,8 +159,7 @@ export function requirePortalAccess() {
 }
 
 export async function optionalAuth(req, _res, next) {
-  const header = req.headers.authorization || "";
-  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : null;
+  const token = bearerToken(req);
   if (!token) {
     req.user = null;
     return next();

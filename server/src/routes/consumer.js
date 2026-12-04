@@ -70,19 +70,15 @@ router.get("/orgs/:orgId/reviews", searchLimiter, optionalAuth, async (req, res)
   const page = asNumber(req.query.page, { field: "page", min: 0, max: 1000 }) || 0;
   const size = asNumber(req.query.pageSize, { field: "pageSize", min: 1, max: MAX_REVIEWS_PAGE_SIZE }) || REVIEWS_PAGE_SIZE;
 
-  const { data: org, error: orgError } = await supabase
-    .from("orgs")
-    .select(ORG_COLUMNS)
-    .eq("id", req.params.orgId)
-    .maybeSingle();
-  if (orgError || !org) return res.status(404).json({ error: "Organization not found." });
+  const orgId = req.params.orgId;
+  const viewerId = req.user?.id || null;
 
   let query = supabase
     .from("reviews")
     .select(`${REVIEW_COLUMNS}, author:profiles!reviews_author_id_fkey(name)`, { count: "exact" })
     // Admin takedowns are invisible here, and they are already excluded from the
     // stats view, so the list and the average always agree.
-    .eq("org_id", org.id)
+    .eq("org_id", orgId)
     .eq("status", "published");
 
   if (ratingFilter !== null) query = query.eq("rating", Math.trunc(ratingFilter));
@@ -92,27 +88,32 @@ router.get("/orgs/:orgId/reviews", searchLimiter, optionalAuth, async (req, res)
   else query = query.order("created_at", { ascending: false });
 
   const from = Math.trunc(page) * Math.trunc(size);
-  const { data, error, count } = await query.range(from, from + Math.trunc(size) - 1);
-  if (error) return res.status(500).json({ error: "Couldn't load reviews." });
 
-  const stats = await reviewStatsFor([org.id]);
-  const viewerId = req.user?.id || null;
-
-  // Asked for directly rather than picked out of the page above. The viewer's
-  // own review may well not be on this page — page 2, or filtered out by a star
+  // The viewer's own review is asked for directly rather than picked out of the
+  // page. It may well not be on this page — page 2, or filtered out by a star
   // filter — and inferring "you haven't reviewed this" from its absence would
   // offer them a "write a review" button that then silently overwrote the review
   // they had already left.
-  let myReview = null;
-  if (viewerId) {
-    const { data: mine } = await supabase
-      .from("reviews")
-      .select("id, rating, body")
-      .eq("org_id", org.id)
-      .eq("author_id", viewerId)
-      .maybeSingle();
-    if (mine) myReview = { id: mine.id, rating: mine.rating, body: mine.body || "" };
-  }
+  //
+  // None of the four queries depends on another, so they run together; the
+  // organization check still decides the response first.
+  const [orgResult, pageResult, stats, mineResult] = await Promise.all([
+    supabase.from("orgs").select(ORG_COLUMNS).eq("id", orgId).maybeSingle(),
+    query.range(from, from + Math.trunc(size) - 1),
+    reviewStatsFor([orgId]),
+    viewerId
+      ? supabase.from("reviews").select("id, rating, body").eq("org_id", orgId).eq("author_id", viewerId).maybeSingle()
+      : null,
+  ]);
+
+  const { data: org, error: orgError } = orgResult;
+  if (orgError || !org) return res.status(404).json({ error: "Organization not found." });
+
+  const { data, error, count } = pageResult;
+  if (error) return res.status(500).json({ error: "Couldn't load reviews." });
+
+  const mine = mineResult?.data;
+  const myReview = mine ? { id: mine.id, rating: mine.rating, body: mine.body || "" } : null;
 
   res.json({
     org: { id: org.id, name: org.name, verified: org.verified },
@@ -281,7 +282,6 @@ router.get("/search", searchLimiter, async (req, res) => {
 
   const effectiveZip = zip || "77494";
   const origin = geocodeZip(effectiveZip);
-  await trackEvent("search", { zip: effectiveZip, category: category || null });
 
   let query = supabase
     .from("offerings")
@@ -293,7 +293,13 @@ router.get("/search", searchLimiter, async (req, res) => {
   if (category) query = query.eq("category", category);
   query = query.limit(MAX_SEARCH_SCAN);
 
-  const { data, error } = await query;
+  // The analytics write is awaited, not fired and forgotten — on Vercel the
+  // function can be frozen as soon as the response is sent — but it runs
+  // alongside the search rather than ahead of it.
+  const [, { data, error }] = await Promise.all([
+    trackEvent("search", { zip: effectiveZip, category: category || null }),
+    query,
+  ]);
   if (error) return res.status(500).json({ error: "Search failed." });
 
   let results = data
@@ -338,14 +344,11 @@ router.get("/search", searchLimiter, async (req, res) => {
 });
 
 router.get("/locations/:id", async (req, res) => {
-  const found = await findLocation(req.params.id);
+  const [found, { data, error }] = await Promise.all([
+    findLocation(req.params.id),
+    supabase.from("offerings").select(OFFERING_COLUMNS).eq("location_id", req.params.id).eq("status", "published"),
+  ]);
   if (!found) return res.status(404).json({ error: "Provider location not found." });
-
-  const { data, error } = await supabase
-    .from("offerings")
-    .select(OFFERING_COLUMNS)
-    .eq("location_id", found.location.id)
-    .eq("status", "published");
   if (error) return res.status(500).json({ error: "Couldn't load offerings." });
 
   const offerings = data.map((offering) => serializeOfferingDetail({ offering, ...found }));
@@ -355,9 +358,11 @@ router.get("/locations/:id", async (req, res) => {
 router.get("/offerings/:id", async (req, res) => {
   const found = await findOffering(req.params.id);
   if (!found) return res.status(404).json({ error: "Offering not found." });
-  await trackEvent("offer_view", { offeringId: found.offering.id, category: found.offering.category });
 
-  const stats = await reviewStatsFor([found.org.id]);
+  const [, stats] = await Promise.all([
+    trackEvent("offer_view", { offeringId: found.offering.id, category: found.offering.category }),
+    reviewStatsFor([found.org.id]),
+  ]);
   res.json({ ...serializeOfferingDetail(found), rating: ratingSummary(stats.get(found.org.id)) });
 });
 
@@ -421,27 +426,25 @@ router.post("/leads", leadLimiter, optionalAuth, async (req, res) => {
   if (!phone && !email) return res.status(400).json({ error: "A phone number or email is required." });
   if (!body.consentToContact) return res.status(400).json({ error: "Consent to contact is required to submit a request." });
 
-  const found = await findLocation(locationId);
+  // Three independent lookups, run together. The location check still decides
+  // first, so an unknown location is a 404 even for a retried request.
+  const [found, duplicateResult, offeringFound] = await Promise.all([
+    findLocation(locationId),
+    clientRequestId
+      ? supabase.from("leads").select("id, status, createdAt:created_at").eq("client_request_id", clientRequestId).maybeSingle()
+      : null,
+    offeringId ? findOffering(offeringId) : null,
+  ]);
   if (!found) return res.status(404).json({ error: "Provider location not found." });
 
-  if (clientRequestId) {
-    const { data: existing } = await supabase
-      .from("leads")
-      .select("id, status, createdAt:created_at")
-      .eq("client_request_id", clientRequestId)
-      .maybeSingle();
-    if (existing) {
-      return res
-        .status(200)
-        .json({ leadId: existing.id, status: existing.status, providerName: found.org.name, createdAt: existing.createdAt, duplicate: true });
-    }
+  const existing = duplicateResult?.data;
+  if (existing) {
+    return res
+      .status(200)
+      .json({ leadId: existing.id, status: existing.status, providerName: found.org.name, createdAt: existing.createdAt, duplicate: true });
   }
 
-  let offeringSnapshot = null;
-  if (offeringId) {
-    const offeringFound = await findOffering(offeringId);
-    if (offeringFound) offeringSnapshot = offeringFound.offering;
-  }
+  const offeringSnapshot = offeringFound ? offeringFound.offering : null;
 
   const now = new Date().toISOString();
   const { data: lead, error } = await supabase
@@ -470,17 +473,16 @@ router.post("/leads", leadLimiter, optionalAuth, async (req, res) => {
     .single();
   if (error) return res.status(500).json({ error: "Couldn't submit your request." });
 
-  await supabase.from("lead_status_history").insert({ lead_id: lead.id, status: "new", at: now });
-  await trackEvent("lead_submitted", { leadId: lead.id, locationId: found.location.id, offeringId: offeringSnapshot?.id || null });
-
-  const { data: providerProfiles } = await supabase
-    .from("profiles")
-    .select("email")
-    .eq("role", "provider")
-    .eq("org_id", found.org.id);
-  for (const p of providerProfiles || []) {
-    if (p.email) await appendAudit({ actor: "System", action: "lead_email_notification", entity: lead.id, to: p.email });
-  }
+  const [, , { data: providerProfiles }] = await Promise.all([
+    supabase.from("lead_status_history").insert({ lead_id: lead.id, status: "new", at: now }),
+    trackEvent("lead_submitted", { leadId: lead.id, locationId: found.location.id, offeringId: offeringSnapshot?.id || null }),
+    supabase.from("profiles").select("email").eq("role", "provider").eq("org_id", found.org.id),
+  ]);
+  await appendAudit(
+    (providerProfiles || [])
+      .filter((p) => p.email)
+      .map((p) => ({ actor: "System", action: "lead_email_notification", entity: lead.id, to: p.email }))
+  );
 
   res.status(201).json({ leadId: lead.id, status: lead.status, providerName: found.org.name, createdAt: lead.createdAt });
 });
@@ -504,11 +506,19 @@ router.get("/leads", requireAuth("consumer"), async (req, res) => {
 });
 
 router.get("/saved", requireAuth("consumer"), async (req, res) => {
-  const { data: savedRows, error: savedError } = await supabase
-    .from("saved_providers")
-    .select(`location:locations(${LOCATION_COLUMNS}, org:orgs(${ORG_COLUMNS}))`)
-    .eq("consumer_id", req.user.id);
+  const [{ data: savedRows, error: savedError }, { data: comparisons, error: compError }] = await Promise.all([
+    supabase
+      .from("saved_providers")
+      .select(`location:locations(${LOCATION_COLUMNS}, org:orgs(${ORG_COLUMNS}))`)
+      .eq("consumer_id", req.user.id),
+    supabase
+      .from("saved_comparisons")
+      .select("id, name, offeringIds:offering_ids, createdAt:created_at")
+      .eq("consumer_id", req.user.id)
+      .order("created_at", { ascending: false }),
+  ]);
   if (savedError) return res.status(500).json({ error: "Couldn't load saved providers." });
+  if (compError) return res.status(500).json({ error: "Couldn't load saved comparisons." });
 
   const providers = savedRows
     .filter((r) => r.location && r.location.org)
@@ -516,13 +526,6 @@ router.get("/saved", requireAuth("consumer"), async (req, res) => {
       const { org, ...location } = r.location;
       return serializeLocation({ location, org });
     });
-
-  const { data: comparisons, error: compError } = await supabase
-    .from("saved_comparisons")
-    .select("id, name, offeringIds:offering_ids, createdAt:created_at")
-    .eq("consumer_id", req.user.id)
-    .order("created_at", { ascending: false });
-  if (compError) return res.status(500).json({ error: "Couldn't load saved comparisons." });
 
   res.json({ providers, comparisons });
 });

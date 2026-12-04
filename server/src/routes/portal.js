@@ -18,6 +18,30 @@ const router = createRouter();
 router.use((req, res, next) => (requireSupabase(res) ? next() : undefined));
 
 const MAX_CSV_ROWS = 1000;
+// Updates in flight at once during an import: enough to cut a large file's wall
+// time several-fold without opening hundreds of connections at once.
+const IMPORT_CONCURRENCY = 8;
+// Ids per `in` lookup. Filters go in the URL, and a thousand UUIDs would make
+// one long enough for a gateway to refuse.
+const ID_LOOKUP_CHUNK = 100;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function chunk(items, size) {
+  const parts = [];
+  for (let i = 0; i < items.length; i += size) parts.push(items.slice(i, i + size));
+  return parts;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
 
 const STALE_REVIEW_DAYS = 90;
 const LEAD_STATUSES = ["new", "contacted", "appointment_scheduled", "quoted", "converted", "closed_lost", "do_not_contact"];
@@ -58,6 +82,18 @@ async function assertOwnsLocation(orgId, locationId) {
   if (!orgId || !locationId) return false;
   const { data } = await supabase.from("locations").select("id").eq("org_id", orgId).eq("id", locationId).maybeSingle();
   return Boolean(data);
+}
+
+/**
+ * The org's location ids, for checking ownership of a record fetched at the
+ * same time. assertOwnsLocation needs the record's location id first, so it
+ * costs a second round trip after the fetch; this runs alongside it. Like
+ * assertOwnsLocation it fails closed: an error yields no locations.
+ */
+async function ownedLocationIds(orgId) {
+  if (!orgId) return new Set();
+  const { data } = await supabase.from("locations").select("id").eq("org_id", orgId);
+  return new Set((data || []).map((l) => l.id));
 }
 
 /**
@@ -188,19 +224,22 @@ router.delete("/reviews/:id/response", async (req, res) => {
 
 router.get("/dashboard", async (req, res) => {
   const { orgId } = req.user;
-  const { data: org } = await supabase.from("orgs").select(ORG_COLUMNS).eq("id", orgId).maybeSingle();
-  const locIds = await orgLocationIds(orgId);
+  const [{ data: org }, locIds] = await Promise.all([
+    supabase.from("orgs").select(ORG_COLUMNS).eq("id", orgId).maybeSingle(),
+    orgLocationIds(orgId),
+  ]);
 
   let orgLeads = [];
   let orgOfferings = [];
   if (locIds.length > 0) {
-    const { data: leadsData } = await supabase
-      .from("leads")
-      .select("id, firstName:first_name, lastName:last_name, createdAt:created_at, statusHistory:lead_status_history(status, at)")
-      .in("location_id", locIds);
+    const [{ data: leadsData }, { data: offeringsData }] = await Promise.all([
+      supabase
+        .from("leads")
+        .select("id, firstName:first_name, lastName:last_name, createdAt:created_at, statusHistory:lead_status_history(status, at)")
+        .in("location_id", locIds),
+      supabase.from("offerings").select(OFFERING_COLUMNS).in("location_id", locIds),
+    ]);
     orgLeads = leadsData || [];
-
-    const { data: offeringsData } = await supabase.from("offerings").select(OFFERING_COLUMNS).in("location_id", locIds);
     orgOfferings = offeringsData || [];
   }
 
@@ -220,11 +259,15 @@ router.get("/dashboard", async (req, res) => {
   const medianResponseHours = responseHours.length === 0 ? null : responseHours[Math.floor(responseHours.length / 2)];
 
   const publishedOfferings = orgOfferings.filter((o) => o.status === "published");
-  const reviewedRecently = publishedOfferings.filter((o) => disclosureCompleteness(o).complete === disclosureCompleteness(o).total);
+  const isComplete = (o) => {
+    const { complete, total } = disclosureCompleteness(o);
+    return complete === total;
+  };
+  const reviewedRecently = publishedOfferings.filter(isComplete);
   const catalogCompletenessPct = publishedOfferings.length
     ? Math.round((reviewedRecently.length / publishedOfferings.length) * 100)
     : 100;
-  const incompleteOffering = publishedOfferings.find((o) => disclosureCompleteness(o).complete < disclosureCompleteness(o).total);
+  const incompleteOffering = publishedOfferings.find((o) => !isComplete(o));
 
   const activity = [
     ...orgLeads.map((l) => ({ type: "lead", label: `New lead — ${l.firstName} ${l.lastName}`, at: l.createdAt })),
@@ -318,8 +361,11 @@ router.post("/catalog", async (req, res) => {
 });
 
 router.put("/catalog/:id", async (req, res) => {
-  const { data: existing, error: findError } = await supabase.from("offerings").select(OFFERING_COLUMNS).eq("id", req.params.id).maybeSingle();
-  if (findError || !existing || !(await assertOwnsLocation(req.user.orgId, existing.locationId))) {
+  const [{ data: existing, error: findError }, owned] = await Promise.all([
+    supabase.from("offerings").select(OFFERING_COLUMNS).eq("id", req.params.id).maybeSingle(),
+    ownedLocationIds(req.user.orgId),
+  ]);
+  if (findError || !existing || !owned.has(existing.locationId)) {
     return res.status(404).json({ error: "Offering not found." });
   }
 
@@ -422,6 +468,8 @@ router.post("/catalog/import", bulkLimiter, async (req, res) => {
   let updated = 0;
   const errors = [];
   const now = new Date().toISOString();
+  // Rows that passed validation, written to the database after the loop.
+  const valid = [];
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -513,42 +561,102 @@ router.post("/catalog/import", bulkLimiter, async (req, res) => {
       continue;
     }
 
-    const existingId = (row.id || "").trim();
-    let existing = null;
-    if (existingId) {
-      const { data } = await supabase.from("offerings").select(OFFERING_COLUMNS).eq("id", existingId).maybeSingle();
-      if (data && locIds.includes(data.locationId)) existing = data;
-    }
+    valid.push({ rowNum, fields, status, existingId: (row.id || "").trim() });
+  }
 
-    if (existing) {
-      await supabase.from("offering_history").insert({ offering_id: existing.id, snapshot: existing, versioned_at: now });
-      const { error } = await supabase
-        .from("offerings")
-        .update({ ...fields, status: status || existing.status, reviewed_date: now })
-        .eq("id", existing.id);
-      if (error) {
-        // Postgres/PostgREST messages name tables, columns, and constraints;
-        // logged server-side, generic to the client.
-        console.error(`catalog import row ${rowNum} failed:`, error.message);
-        errors.push({ row: rowNum, error: "Could not save this row." });
-        continue;
-      }
-      updated += 1;
+  // This used to make two or three sequential round trips per row — a lookup,
+  // then a history insert and an update — so a 1,000-row file was ~3,000 calls
+  // made one after another, well past a serverless function's time limit.
+  // Validation above is unchanged; only the writes are batched.
+
+  // Postgres/PostgREST messages name tables, columns, and constraints: logged
+  // server-side, generic to the client.
+  const rowFailed = (rowNum, error) => {
+    console.error(`catalog import row ${rowNum} failed:`, error.message);
+    errors.push({ row: rowNum, error: "Could not save this row." });
+  };
+
+  // Every existing offering the file names, in a few queries rather than one
+  // per row. Only well-formed UUIDs are asked for: a malformed one makes Postgres
+  // reject the whole `in` list, whereas the per-row lookup this replaces simply
+  // found nothing and treated the row as new — which is still what happens.
+  const ids = [...new Set(valid.map((v) => v.existingId).filter((id) => UUID_RE.test(id)))];
+  const lookups = await Promise.all(
+    chunk(ids, ID_LOOKUP_CHUNK).map((part) => supabase.from("offerings").select(OFFERING_COLUMNS).in("id", part))
+  );
+  // Nothing has been written yet, so failing here is safe — unlike carrying on
+  // and inserting every row the lookup missed as a duplicate.
+  if (lookups.some((r) => r.error)) return res.status(500).json({ error: "Couldn't import catalog." });
+  const existingById = new Map();
+  for (const { data } of lookups) {
+    for (const o of data || []) if (locIds.includes(o.locationId)) existingById.set(o.id, o);
+  }
+
+  const inserts = valid.filter((v) => !existingById.has(v.existingId));
+  const updates = valid.filter((v) => existingById.has(v.existingId));
+
+  // New rows in one statement. A bulk insert is all-or-nothing, so if it fails
+  // the rows are retried one at a time to find which ones were at fault, and
+  // the rest still go in — the same per-row outcome as before.
+  const insertRow = (v) => ({ ...v.fields, currency: "USD", reviewed_date: now, third_party: [], status: v.status || "draft" });
+  if (inserts.length > 0) {
+    const { error } = await supabase.from("offerings").insert(inserts.map(insertRow));
+    if (!error) {
+      created += inserts.length;
     } else {
-      const { error } = await supabase
-        .from("offerings")
-        .insert({ ...fields, currency: "USD", reviewed_date: now, third_party: [], status: status || "draft" });
-      if (error) {
-        // Postgres/PostgREST messages name tables, columns, and constraints;
-        // logged server-side, generic to the client.
-        console.error(`catalog import row ${rowNum} failed:`, error.message);
-        errors.push({ row: rowNum, error: "Could not save this row." });
-        continue;
-      }
-      created += 1;
+      await mapWithConcurrency(inserts, IMPORT_CONCURRENCY, async (v) => {
+        const { error: rowError } = await supabase.from("offerings").insert(insertRow(v));
+        if (rowError) rowFailed(v.rowNum, rowError);
+        else created += 1;
+      });
     }
   }
 
+  if (updates.length > 0) {
+    // Updates differ row to row, so they can't be one statement, but they can
+    // run in parallel. Rows naming the same offering are kept together in file
+    // order, so the last one still wins.
+    const groups = new Map();
+    for (const v of updates) {
+      if (!groups.has(v.existingId)) groups.set(v.existingId, []);
+      groups.get(v.existingId).push(v);
+    }
+
+    // Each update is preceded by a history snapshot of the row as it stood. For
+    // the first row naming an offering that is the pre-import state, which is
+    // already in hand, so those are written together in one insert.
+    await supabase.from("offering_history").insert(
+      [...groups.keys()].map((id) => ({ offering_id: id, snapshot: existingById.get(id), versioned_at: now }))
+    );
+
+    await mapWithConcurrency([...groups.values()], IMPORT_CONCURRENCY, async (group) => {
+      let current = existingById.get(group[0].existingId);
+      for (let k = 0; k < group.length; k++) {
+        const v = group[k];
+        // A later row naming the same offering snapshots what the earlier row
+        // left, which the update below returns rather than needing a re-read.
+        if (k > 0) {
+          await supabase.from("offering_history").insert({ offering_id: current.id, snapshot: current, versioned_at: now });
+        }
+        const { data, error } = await supabase
+          .from("offerings")
+          .update({ ...v.fields, status: v.status || current.status, reviewed_date: now })
+          .eq("id", current.id)
+          .select(OFFERING_COLUMNS)
+          .maybeSingle();
+        if (error) {
+          rowFailed(v.rowNum, error);
+        } else {
+          updated += 1;
+          if (data) current = data;
+        }
+      }
+    });
+  }
+
+  // Validation errors are found in file order and database errors afterwards;
+  // report them all in file order, as before.
+  errors.sort((a, b) => a.row - b.row);
   res.json({ created, updated, errors });
 });
 
@@ -592,20 +700,22 @@ router.get("/leads", async (req, res) => {
 });
 
 router.get("/leads/:id", async (req, res) => {
-  const { data: lead, error } = await supabase.from("leads").select(LEAD_DETAIL_COLUMNS).eq("id", req.params.id).maybeSingle();
-  if (error || !lead || !(await assertOwnsLocation(req.user.orgId, lead.locationId))) {
+  const [{ data: lead, error }, owned] = await Promise.all([
+    supabase.from("leads").select(LEAD_DETAIL_COLUMNS).eq("id", req.params.id).maybeSingle(),
+    ownedLocationIds(req.user.orgId),
+  ]);
+  if (error || !lead || !owned.has(lead.locationId)) {
     return res.status(404).json({ error: "Lead not found." });
   }
   res.json(withSortedHistory(lead));
 });
 
 router.patch("/leads/:id", async (req, res) => {
-  const { data: lead, error: findError } = await supabase
-    .from("leads")
-    .select("id, locationId:location_id, status")
-    .eq("id", req.params.id)
-    .maybeSingle();
-  if (findError || !lead || !(await assertOwnsLocation(req.user.orgId, lead.locationId))) {
+  const [{ data: lead, error: findError }, owned] = await Promise.all([
+    supabase.from("leads").select("id, locationId:location_id, status").eq("id", req.params.id).maybeSingle(),
+    ownedLocationIds(req.user.orgId),
+  ]);
+  if (findError || !lead || !owned.has(lead.locationId)) {
     return res.status(404).json({ error: "Lead not found." });
   }
   const body = req.body || {};
